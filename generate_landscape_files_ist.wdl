@@ -229,9 +229,44 @@ def verify_atera_barcodes(bundle):
           f"(chunk size {chunk_len:,}, {n_chunks} chunk(s))")
 
 
+def patch_atera_cluster_signatures():
+    """Compute the Atera cluster signatures (df_sig) one gene at a time.
+
+    celldega's atera_cluster_signatures converts the whole sparse cells x genes table into one scipy
+    matrix (DataFrame.sparse.to_coo), which needs int64 row/column/value arrays for every nonzero plus
+    concatenated copies -- hundreds of GB for millions of cells, so the container is OOM-killed (137).
+    This gives the same result (mean expression per cluster) with a bincount per gene column.
+    """
+    import numpy as np
+    import pandas as pd
+    import celldega.pre as pre
+    import celldega.pre.atera as atera
+
+    def atera_cluster_signatures(cbg, clusters):
+        clusters = clusters.reindex(cbg.index)
+        valid = clusters.notna().to_numpy()
+        cluster_names = sorted(clusters[valid].unique().tolist())
+        n_clusters = len(cluster_names)
+        codes = np.full(len(cbg.index), -1, dtype=np.int64)
+        codes[valid] = pd.Categorical(clusters[valid], categories=cluster_names).codes
+        counts = np.bincount(codes[valid], minlength=n_clusters).astype(float)
+        sums = np.zeros((cbg.shape[1], n_clusters))
+        for j, (_, col) in enumerate(cbg.items()):
+            arr = col.array                      # pandas SparseArray: only the nonzero cells
+            c = codes[np.asarray(arr.sp_index.indices)]
+            keep = c >= 0
+            sums[j] = np.bincount(c[keep], weights=np.asarray(arr.sp_values, dtype=float)[keep], minlength=n_clusters)
+        return pd.DataFrame(sums / counts, index=cbg.columns.tolist(), columns=cluster_names)
+
+    atera.atera_cluster_signatures = atera_cluster_signatures
+    pre.atera_cluster_signatures = atera_cluster_signatures   # celldega.pre imported it by name
+
+
 if "~{technology}" == "Atera":
     patch_zarr_short_object_chunks()
     print("Applied the zarr short string-chunk patch for Atera")
+    patch_atera_cluster_signatures()
+    print("Applied the low-memory cluster signature patch for Atera")
     # Fail fast (seconds, before the long run) unless the patched read returns exactly the stored barcodes
     verify_atera_barcodes(os.path.join(os.environ["DATA_ROOT"], os.environ["SAMPLE"]))
 
