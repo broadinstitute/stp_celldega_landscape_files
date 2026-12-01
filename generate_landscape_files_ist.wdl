@@ -13,6 +13,11 @@ task generate_landscape_files {
     # itself (experiment.spatial); here it only enables the input check below.
     String technology = "Xenium"
     Int disk_gb = 200
+    # Re-run only the Clustergram marker store (markers.zarr) for a sample whose other
+    # landscape files already exist under bucket_path_landscape_files/sample: skips the
+    # raw-data download and dega.pre.main, reads cbg/, df_sig.parquet and cell_clusters/
+    # back from the bucket, and uploads just markers.zarr.
+    Boolean markers_only = false
   }
 
   command <<<
@@ -23,6 +28,7 @@ task generate_landscape_files {
     SAMPLE="~{sample}"
     USER_DATA_DIR="~{data_dir}"
     USER_OUTPUT_DIR="~{bucket_path_landscape_files}"
+    MARKERS_ONLY="~{markers_only}"
 
     DATA_ROOT="${PWD}"
     OUTDIR="${DATA_ROOT}/landscape_files_temp"
@@ -40,6 +46,7 @@ task generate_landscape_files {
       GCS_EXTRA_EXCLUDES=(--exclude "^(morphology_3d/|diffexp_genes/|binned_transcripts\.zarr\.zip$|csc_cell_feature_matrix\.zarr\.zip$)")
     fi
 
+    if [[ "${MARKERS_ONLY}" != "true" ]]; then
     echo "Checking data_dir source: ${USER_DATA_DIR}"
 
     if [[ "${USER_DATA_DIR}" == s3://* ]]; then
@@ -279,6 +286,25 @@ dega.pre.main(
     use_int_index=True,
 )
 PY
+    else
+      echo "markers_only: reading existing landscape files from ${USER_OUTPUT_DIR%/}/${SAMPLE}/"
+      if [[ "${USER_OUTPUT_DIR}" == s3://* ]]; then
+        aws s3 sync "${USER_OUTPUT_DIR%/}/${SAMPLE}/" "${OUTDIR}/" --exclude "*" --include "cbg/*" --include "df_sig.parquet" --include "cell_clusters/*" --no-progress
+      elif [[ "${USER_OUTPUT_DIR}" == gs://* ]]; then
+        gcloud storage cp -r "${USER_OUTPUT_DIR%/}/${SAMPLE}/cbg" "${USER_OUTPUT_DIR%/}/${SAMPLE}/cell_clusters" "${USER_OUTPUT_DIR%/}/${SAMPLE}/df_sig.parquet" "${OUTDIR}/"
+      else
+        echo "ERROR: bucket_path_landscape_files must start with s3:// or gs://"
+        exit 1
+      fi
+      for f in df_sig.parquet cell_clusters/cluster.parquet cell_clusters/meta_cluster.parquet; do
+        [[ -e "${OUTDIR}/${f}" ]] || { echo "ERROR: ${f} not found under ${USER_OUTPUT_DIR%/}/${SAMPLE}/ (markers_only needs a finished run)" >&2; exit 2; }
+      done
+      if [[ -z "$(find "${OUTDIR}/cbg" -name '*.parquet' -print -quit 2>/dev/null)" ]]; then
+        echo "ERROR: no cbg/*.parquet under ${USER_OUTPUT_DIR%/}/${SAMPLE}/" >&2
+        exit 2
+      fi
+      export SAMPLE DATA_ROOT OUTDIR
+    fi
 
     # Precompute the Clustergram marker store (markers.zarr) so the visualization
     # notebook only has to read it from disk. Runs in its own python process and
@@ -288,7 +314,6 @@ PY
     python3 <<'PY' || ZARR_STATUS=$?
 import os
 import shutil
-import warnings
 from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -297,8 +322,8 @@ import anndata as ad
 import celldega as dega
 import numpy as np
 import pandas as pd
-import scanpy as sc
-import scipy.sparse as sp
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
 
 assert int(_pkg_version("zarr").split(".")[0]) >= 3, "zarr >= 3 is required"
 
@@ -319,41 +344,110 @@ def _cluster_key(label):
 clusters = sorted(df_sig.columns, key=_cluster_key)   # Leiden cluster labels
 genes = df_sig.index.tolist()
 
-# Cell x gene counts from the per-gene cbg files (sparse: cell position -> count)
+# Cell x gene counts from the per-gene cbg files (sparse: cell position -> count).
+# The full cells x genes matrix is never built: scanpy's marker ranking copies it for every
+# cluster and ran out of memory on millions of cells, so the statistics below are accumulated
+# gene by gene instead (same numbers as normalize_total + log1p + rank_genes_groups "t-test").
 def load_gene(gene):
     counts = pd.read_parquet(region_dir / "cbg" / f"{gene}.parquet").iloc[:, 0]
-    return counts.index.to_numpy(), counts.to_numpy(dtype="float32")
+    return counts.index.to_numpy().astype(np.int32), counts.to_numpy(dtype="float32")
 
 with ThreadPoolExecutor(N_THREADS) as pool:
     per_gene = list(pool.map(load_gene, genes))
 
-indptr = np.cumsum([0] + [len(rows) for rows, _ in per_gene])
-counts = sp.csc_matrix(
-    (np.concatenate([v for _, v in per_gene]), np.concatenate([r for r, _ in per_gene]), indptr),
-    shape=(len(cell_cluster), len(genes)),
-).tocsr()
-cells = ad.AnnData(
-    counts,
-    obs=pd.DataFrame({"leiden": pd.Categorical(cell_cluster.values, categories=clusters)}, index=cell_cluster.index),
-    var=pd.DataFrame(index=genes),
-)
-cells.uns["leiden_colors"] = meta_cluster.loc[clusters, "color"].tolist()    # same colors as the Landscape
-print(f"{cells.n_obs:,} cells x {cells.n_vars:,} genes; {int(cells.obs['leiden'].isna().sum()):,} cells without a cluster are ignored")
+n_cells, n_genes, n_clusters = len(cell_cluster), len(genes), len(clusters)
+codes = pd.Categorical(cell_cluster.values, categories=clusters).codes.astype(np.int64)
+n_unclustered = int((codes < 0).sum())
+codes[codes < 0] = n_clusters      # cells without a cluster only count as "rest", as in scanpy
+group_n = np.bincount(codes, minlength=n_clusters + 1).astype(np.float64)
+print(f"{n_cells:,} cells x {n_genes:,} genes; {n_unclustered:,} cells without a cluster are ignored")
 
-# Marker ranking on log-normalized counts (each cluster vs the rest)
-sc.pp.normalize_total(cells)
-sc.pp.log1p(cells)
-with warnings.catch_warnings():
-    warnings.simplefilter("ignore")
-    sc.tl.rank_genes_groups(cells, groupby="leiden", method="t-test", use_raw=False, n_genes=cells.n_vars)
+# normalize_total: scale every cell to the median total count of the non-empty cells
+totals = np.zeros(n_cells)
+for rows, vals in per_gene:
+    totals[rows] += vals           # cell positions are unique within a gene
+scale = np.zeros(n_cells)
+np.divide(np.median(totals[totals > 0]), totals, out=scale, where=totals > 0)
+del totals
+
+# log1p, then per cluster: sum, sum of squares and number of cells with expression > 0
+sums = np.zeros((n_clusters + 1, n_genes))
+squares = np.zeros((n_clusters + 1, n_genes))
+detected = np.zeros((n_clusters + 1, n_genes))
+for j in range(n_genes):
+    rows, vals = per_gene[j]
+    per_gene[j] = None             # release as we go
+    x = np.log1p(vals * scale[rows])
+    c = codes[rows]
+    sums[:, j] = np.bincount(c, weights=x, minlength=n_clusters + 1)
+    squares[:, j] = np.bincount(c, weights=x * x, minlength=n_clusters + 1)
+    detected[:, j] = np.bincount(c, weights=(vals > 0), minlength=n_clusters + 1)
+del per_gene, scale, codes
+
+def mean_var(total, total_sq, n):
+    mean = total / n
+    var = np.maximum(total_sq / n - mean**2, 0.0)
+    if n > 1:
+        var *= n / (n - 1)         # unbiased variance, as scanpy
+    return mean, var
+
+# Marker ranking: each cluster vs the rest, Welch's t-test with Benjamini-Hochberg correction
+total_sum, total_sq = sums.sum(axis=0), squares.sum(axis=0)
+frames = []
+for g, cluster in enumerate(clusters):
+    n1, n2 = group_n[g], n_cells - group_n[g]
+    if n1 == 0 or n2 == 0:
+        continue
+    mean1, var1 = mean_var(sums[g], squares[g], n1)
+    mean2, var2 = mean_var(total_sum - sums[g], total_sq - squares[g], n2)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        scores, pvals = stats.ttest_ind_from_stats(mean1, np.sqrt(var1), n1, mean2, np.sqrt(var2), n2, equal_var=False)
+    scores = np.where(np.isnan(scores), 0.0, scores)
+    pvals = np.where(np.isnan(pvals), 1.0, pvals)
+    pvals_adj = multipletests(pvals, alpha=0.05, method="fdr_bh")[1]
+    logfoldchanges = np.log2((np.expm1(mean1) + 1e-9) / (np.expm1(mean2) + 1e-9))
+    order = np.argsort(-scores, kind="stable")
+    frames.append(pd.DataFrame({
+        "group": cluster,
+        "names": np.asarray(genes, dtype=object)[order],
+        "scores": scores[order],
+        "logfoldchanges": logfoldchanges[order],
+        "pvals": pvals[order],
+        "pvals_adj": pvals_adj[order],
+        "rank": np.arange(n_genes),
+    }))
+assert frames, "need at least one cluster with cells inside and outside it to rank markers"
+markers = pd.concat(frames, ignore_index=True)
+
 # Color each gene by the cluster where its marker score is highest
-markers = sc.get.rank_genes_groups_df(cells, group=None)
 best_group = markers.sort_values("scores", ascending=False).drop_duplicates("names").set_index("names")["group"]
-cells.var["leiden_marker"] = pd.Categorical(best_group.reindex(cells.var_names), categories=clusters)
+var = pd.DataFrame(index=pd.Index(genes))
+var["leiden_marker"] = pd.Categorical(best_group.reindex(var.index), categories=clusters)
 
-# Celldega aggregates the cells into cluster signatures (mean expression) and the
-# fraction of cells expressing each gene (dot size), reusing the ranks computed above.
-mat = dega.clust.Matrix(cells, groupby="leiden", col_attr=["leiden"], row_attr=["leiden_marker"])
+# Cluster signatures (mean log-normalized expression, the color) and the fraction of cells
+# expressing each gene (dot size), laid out as dega.clust.Matrix(adata, groupby="leiden") would
+present = group_n[:n_clusters] > 0
+group_names = [name for name, keep in zip(clusters, present) if keep]
+group_sizes = group_n[:n_clusters][present]
+palette = dict(zip(clusters, meta_cluster.loc[clusters, "color"].tolist()))   # same colors as the Landscape
+obs = pd.DataFrame({"leiden": group_names, "n_cells": group_sizes.astype(int)}, index=pd.Index(group_names))
+obs["color"] = [palette.get(name, "#808080") for name in group_names]
+signature = ad.AnnData(X=(sums[:n_clusters][present] / group_sizes[:, None]).astype(np.float32), obs=obs, var=var.copy())
+signature.uns["leiden_colors"] = obs["color"].tolist()
+signature.uns["rank_genes_groups"] = {column: markers[column].tolist() for column in markers.columns}
+signature.uns["axis_entities"] = {
+    "row_entity": {"entity": "gene", "attr": "name"},
+    "col_entity": {"entity": "cell", "attr": "leiden"},
+}
+fraction = ad.AnnData(
+    X=detected[:n_clusters][present] / group_sizes[:, None],
+    obs=pd.DataFrame(index=pd.Index(group_names)),
+    var=var.copy(),
+)
+del sums, squares, detected, markers
+
+mat = dega.clust.Matrix(signature, col_attr=["leiden"], row_attr=["leiden_marker"])
+mat.set_size_matrix(fraction)
 mat.norm("row", by="zscore")
 mat.cluster(view="rank_genes_groups", levels=MARKER_LEVELS)
 
@@ -371,7 +465,16 @@ PY
 
     echo "Syncing outputs back to bucket..."
 
-    if [[ "${USER_OUTPUT_DIR}" == s3://* ]]; then
+    if [[ "${MARKERS_ONLY}" == "true" ]]; then
+      # only markers.zarr is new; replace the stored copy rather than merge into it
+      if [[ -d "${OUTDIR}/markers.zarr" ]]; then
+        if [[ "${USER_OUTPUT_DIR}" == s3://* ]]; then
+          aws s3 sync "${OUTDIR}/markers.zarr/" "${USER_OUTPUT_DIR%/}/${SAMPLE}/markers.zarr/" --delete --no-progress
+        else
+          gcloud storage rsync -r --delete-unmatched-destination-objects "${OUTDIR}/markers.zarr" "${USER_OUTPUT_DIR%/}/${SAMPLE}/markers.zarr"
+        fi
+      fi
+    elif [[ "${USER_OUTPUT_DIR}" == s3://* ]]; then
       aws s3 sync "${OUTDIR}/" "${USER_OUTPUT_DIR%/}/${SAMPLE}/" --no-progress
     elif [[ "${USER_OUTPUT_DIR}" == gs://* ]]; then
       gcloud storage rsync -r "${OUTDIR}/" "${USER_OUTPUT_DIR%/}/${SAMPLE}/"

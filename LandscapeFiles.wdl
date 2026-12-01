@@ -21,6 +21,9 @@ workflow LandscapeFiles {
     # for Atera, whose bundles are large (transcripts + morphology inputs plus
     # ~20 GB of DegaFiles for a WTA region). Set it to override.
     Int? disk_gb
+    # Re-run only markers.zarr for a sample whose other landscape files are already in
+    # bucket_path_landscape_files (Xenium/MERSCOPE/Atera): skips preprocessing.
+    Boolean markers_only = false
     String celldega_docker_image = "jishar7/celldega_landscape_files:main_V1.10"
   }
 
@@ -36,6 +39,7 @@ workflow LandscapeFiles {
         celldega_docker_image = celldega_docker_image,
         image_tile_layer = image_tile_layer,
         technology = technology,
+        markers_only = markers_only,
         disk_gb = select_first([disk_gb, if technology == "Atera" then 500 else 200])
     }
   }
