@@ -349,11 +349,15 @@ genes = df_sig.index.tolist()
 # cluster and ran out of memory on millions of cells, so the statistics below are accumulated
 # gene by gene instead (same numbers as normalize_total + log1p + rank_genes_groups "t-test").
 def load_gene(gene):
-    counts = pd.read_parquet(region_dir / "cbg" / f"{gene}.parquet").iloc[:, 0]
+    path = region_dir / "cbg" / f"{gene}.parquet"
+    if not path.exists():          # celldega writes no file for a gene without any counts in this region
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype="float32")
+    counts = pd.read_parquet(path).iloc[:, 0]
     return counts.index.to_numpy().astype(np.int32), counts.to_numpy(dtype="float32")
 
 with ThreadPoolExecutor(N_THREADS) as pool:
     per_gene = list(pool.map(load_gene, genes))
+print(f"{sum(len(rows) == 0 for rows, _ in per_gene):,} genes have no counts in this region (no cbg file)")
 
 n_cells, n_genes, n_clusters = len(cell_cluster), len(genes), len(clusters)
 codes = pd.Categorical(cell_cluster.values, categories=clusters).codes.astype(np.int64)
